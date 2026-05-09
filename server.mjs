@@ -3,8 +3,21 @@ import { Readable } from "node:stream";
 
 const PORT = Number(process.env.PORT || 8787);
 const MIMO_API_KEY = process.env.MIMO_API_KEY;
-const MIMO_MODEL = process.env.MIMO_MODEL || "mimo-v2.5-pro";
 const MIMO_AUTH_MODE = process.env.MIMO_AUTH_MODE || "xkey";
+
+const MIMO_TEXT_MODEL =
+  process.env.MIMO_TEXT_MODEL ||
+  process.env.MIMO_MODEL ||
+  "mimo-v2.5-pro";
+
+const MIMO_VISION_MODEL =
+  process.env.MIMO_VISION_MODEL ||
+  "mimo-v2.5";
+
+const MIMO_VISION_FALLBACK_MODEL =
+  process.env.MIMO_VISION_FALLBACK_MODEL ||
+  "mimo-v2-omni";
+
 const MIMO_BASE = "https://token-plan-cn.xiaomimimo.com/anthropic";
 
 if (!MIMO_API_KEY) {
@@ -65,6 +78,39 @@ function estimateTokensFromBody(body) {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
+function hasImageInput(value) {
+  if (Array.isArray(value)) {
+    return value.some(item => hasImageInput(item));
+  }
+
+  if (value && typeof value === "object") {
+    if (
+      value.type === "image" ||
+      value.type === "input_image" ||
+      value.type === "image_url" ||
+      value.image_url ||
+      value.source?.type === "base64" ||
+      value.source?.type === "url"
+    ) {
+      return true;
+    }
+
+    return Object.values(value).some(child => hasImageInput(child));
+  }
+
+  return false;
+}
+
+function looksLikeImageUnsupportedError(text) {
+  if (!text) return false;
+  const s = String(text).toLowerCase();
+  return (
+    s.includes("support image input") ||
+    s.includes("image input") ||
+    s.includes("no endpoints found")
+  );
+}
+
 const modelsResponse = {
   data: [
     {
@@ -102,18 +148,14 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method !== "POST") {
       return sendJson(res, 405, {
-        error: {
-          message: "Method not allowed",
-        },
+        error: { message: "Method not allowed" },
       });
     }
 
     if (url.pathname !== "/v1/messages" && url.pathname !== "/v1/messages/count_tokens") {
       log(`[${requestId}] NOT FOUND`, url.pathname);
       return sendJson(res, 404, {
-        error: {
-          message: `Not found: ${url.pathname}`,
-        },
+        error: { message: `Not found: ${url.pathname}` },
       });
     }
 
@@ -133,55 +175,101 @@ const server = http.createServer(async (req, res) => {
     }
 
     const beforeModel = body.model;
-    body.model = MIMO_MODEL;
-
-    log(`[${requestId}] MODEL`, beforeModel, "=>", body.model);
+    const containsImage = hasImageInput(body);
 
     if (url.pathname === "/v1/messages/count_tokens") {
       const estimated = estimateTokensFromBody(body);
-      log(`[${requestId}] LOCAL COUNT_TOKENS`, estimated);
+      log(
+        `[${requestId}] COUNT_TOKENS`,
+        beforeModel,
+        containsImage ? "[image]" : "[text]",
+        "=>",
+        estimated
+      );
       return sendJson(res, 200, {
         input_tokens: estimated,
       });
     }
 
-    log(`[${requestId}] STREAM`, body.stream === true ? "true" : "false");
+    const candidateModels = containsImage
+      ? [MIMO_VISION_MODEL, MIMO_VISION_FALLBACK_MODEL].filter(Boolean)
+      : [MIMO_TEXT_MODEL];
 
-    const upstreamUrl = `${MIMO_BASE}/v1/messages${url.search}`;
-    log(`[${requestId}] UPSTREAM`, upstreamUrl, `auth=${MIMO_AUTH_MODE}`);
+    log(
+      `[${requestId}] ROUTE`,
+      beforeModel,
+      containsImage ? "[vision request]" : "[text request]",
+      "candidates:",
+      candidateModels.join(" -> ")
+    );
 
-    const upstream = await fetch(upstreamUrl, {
-      method: "POST",
-      headers: buildUpstreamHeaders(req),
-      body: JSON.stringify(body),
-    });
+    for (let i = 0; i < candidateModels.length; i++) {
+      const upstreamModel = candidateModels[i];
+      const bodyForUpstream = JSON.parse(JSON.stringify(body));
+      bodyForUpstream.model = upstreamModel;
 
-    log(`[${requestId}] UPSTREAM STATUS`, upstream.status);
+      log(
+        `[${requestId}] TRY MODEL`,
+        `${beforeModel} => ${upstreamModel}`,
+        bodyForUpstream.stream === true ? "[stream]" : "[non-stream]"
+      );
 
-    const responseHeaders = {};
-    for (const [key, value] of upstream.headers.entries()) {
-      const lower = key.toLowerCase();
-      if (!["content-length", "content-encoding", "transfer-encoding"].includes(lower)) {
-        responseHeaders[key] = value;
+      const upstreamUrl = `${MIMO_BASE}/v1/messages${url.search}`;
+      log(`[${requestId}] UPSTREAM`, upstreamUrl, `auth=${MIMO_AUTH_MODE}`);
+
+      const upstream = await fetch(upstreamUrl, {
+        method: "POST",
+        headers: buildUpstreamHeaders(req),
+        body: JSON.stringify(bodyForUpstream),
+      });
+
+      log(`[${requestId}] UPSTREAM STATUS`, upstream.status, `model=${upstreamModel}`);
+
+      const responseHeaders = {};
+      for (const [key, value] of upstream.headers.entries()) {
+        const lower = key.toLowerCase();
+        if (!["content-length", "content-encoding", "transfer-encoding"].includes(lower)) {
+          responseHeaders[key] = value;
+        }
       }
-    }
+      responseHeaders["access-control-allow-origin"] = "*";
 
-    responseHeaders["access-control-allow-origin"] = "*";
+      if (upstream.ok) {
+        res.writeHead(upstream.status, responseHeaders);
+        if (upstream.body) {
+          Readable.fromWeb(upstream.body).pipe(res);
+        } else {
+          res.end(await upstream.text());
+        }
+        return;
+      }
 
-    if (!upstream.ok) {
-      const text = await upstream.text();
-      log(`[${requestId}] UPSTREAM ERROR BODY`, text.slice(0, 2000));
+      const errorText = await upstream.text();
+      log(`[${requestId}] UPSTREAM ERROR BODY`, errorText.slice(0, 2000));
+
+      const canFallback =
+        containsImage &&
+        i < candidateModels.length - 1 &&
+        looksLikeImageUnsupportedError(errorText);
+
+      if (canFallback) {
+        log(
+          `[${requestId}] FALLBACK`,
+          `${upstreamModel} does not support image input, try next model`
+        );
+        continue;
+      }
+
       res.writeHead(upstream.status, responseHeaders);
-      return res.end(text);
+      res.end(errorText);
+      return;
     }
 
-    res.writeHead(upstream.status, responseHeaders);
-
-    if (upstream.body) {
-      Readable.fromWeb(upstream.body).pipe(res);
-    } else {
-      res.end(await upstream.text());
-    }
+    return sendJson(res, 500, {
+      error: {
+        message: "No available upstream model handled the request.",
+      },
+    });
   } catch (err) {
     log(`[${requestId}] PROXY ERROR`, err);
     sendJson(res, 500, {
@@ -194,6 +282,8 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, "127.0.0.1", () => {
   log(`MiMo Claude proxy listening on http://127.0.0.1:${PORT}`);
-  log(`Model route: claude-sonnet-4-5 => ${MIMO_MODEL}`);
+  log(`Text route: claude-sonnet-4-5 => ${MIMO_TEXT_MODEL}`);
+  log(`Vision route: claude-sonnet-4-5 => ${MIMO_VISION_MODEL}`);
+  log(`Vision fallback route: claude-sonnet-4-5 => ${MIMO_VISION_FALLBACK_MODEL}`);
   log(`Upstream auth mode: ${MIMO_AUTH_MODE}`);
 });
